@@ -138,38 +138,22 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 			if _, detectable := DetectModelPlatform(model); !detectable {
 				return decision, fmt.Errorf("resolve account model ownership: %w", err)
 			}
+		} else if len(normalizeCompositeCandidatePlatforms(ownership.CandidatePlatforms)) > 1 {
+			// 稳定候选池：同一公开模型由多个平台同时提供。Matched=true 且
+			// TargetPlatform 为空，不回退 generic/detector，也不在此猜单平台；
+			// 选择期由统一 OpenAI 兼容 selector 按既有 priority/load/sticky 决定。
+			return CompositeRouteDecision{
+				Matched:               true,
+				Source:                CompositeRouteSourceAccountPool,
+				GroupID:               groupID,
+				PublicModel:           model,
+				CandidatePlatforms:    normalizeCompositeCandidatePlatforms(ownership.CandidatePlatforms),
+				Endpoint:              endpoint,
+				RequiredClaimStrength: ownership.RequiredClaimStrength,
+			}, nil
 		} else if ownership.Ambiguous {
-			// Recognizable text models have a canonical primary. Other owners
-			// are considered only by the bounded cross-provider failover plan.
-			guessed, guessable := DetectModelPlatform(model)
-			if ownership.OpenAIGatewayOAuthClaimed && guessable && domain.UsesOpenAIGateway(guessed) {
-				// 未解析的请求由下游 handler 按模型名前缀兜底选平台；只有兜底落在
-				// OpenAI 网关族时，OpenAI 网关 OAuth 声明方才会被误送进 Anthropic 管线。
-				decision.Reason = CompositeRouteReasonOAuthAmbiguous
-				return decision, nil
-			}
-			if guessable && compositeTextEndpoint(endpoint) {
-				source := CompositeRouteSourceDetector
-				// If all native accounts were disabled/removed, start with a
-				// configured compatible owner instead of a terminal model-not-found.
-				owners := orderedCompositeOwners(ownership.Platforms)
-				if len(owners) > 0 {
-					nativeOwned := false
-					for _, owner := range owners {
-						if owner == guessed {
-							nativeOwned = true
-							break
-						}
-					}
-					if !nativeOwned {
-						guessed = owners[0]
-						source = CompositeRouteSourceAccount
-					}
-				}
-				return CompositeRouteDecision{Matched: true, Source: source,
-					GroupID: groupID, PublicModel: model, TargetPlatform: guessed,
-					UpstreamModel: model, Endpoint: endpoint, Reason: CompositeRouteReasonAmbiguous}, nil
-			}
+			// 旧形态保护：Ambiguous=true 但未携带候选集合（老 mock / 异常输入）
+			// 仍明确失败，不伪造 pool，也不让 detector 猜单平台。
 			decision.Reason = CompositeRouteReasonAmbiguous
 			// 未解析的请求由下游 handler 按模型名前缀兜底选平台；只有兜底落在
 			// OpenAI 网关族时，OpenAI 网关 OAuth 声明方才会被误送进 Anthropic 管线。
@@ -184,13 +168,14 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 				return decision, nil
 			}
 			return CompositeRouteDecision{
-				Matched:        true,
-				Source:         CompositeRouteSourceAccount,
-				GroupID:        groupID,
-				PublicModel:    model,
-				TargetPlatform: platform,
-				UpstreamModel:  model,
-				Endpoint:       endpoint,
+				Matched:               true,
+				Source:                CompositeRouteSourceAccount,
+				GroupID:               groupID,
+				PublicModel:           model,
+				TargetPlatform:        platform,
+				UpstreamModel:         model,
+				Endpoint:              endpoint,
+				RequiredClaimStrength: ownership.RequiredClaimStrength,
 			}, nil
 		}
 	}
@@ -281,81 +266,4 @@ func matchCompositeRoute(routes []CompositeModelRoute, model, endpoint string) (
 		return a.route.ID < b.route.ID
 	})
 	return candidates[0].route, true
-}
-
-// ResolveCandidates limits automatic failover to exact model owners in this
-// group. Explicit routes remain pinned; unknown aliases remain fail-closed.
-func (r *CompositeRouteResolver) ResolveCandidates(ctx context.Context, groupID int64, model, endpoint string) ([]CompositeRouteDecision, error) {
-	primary, err := r.Resolve(ctx, groupID, model, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	if !primary.Matched {
-		// OAuth 歧义是分组配置错误，必须上抛给路由层拒绝；其余未命中按无候选处理。
-		if primary.OAuthAmbiguous() {
-			return []CompositeRouteDecision{primary}, nil
-		}
-		return nil, nil
-	}
-	decisions := []CompositeRouteDecision{primary}
-	if primary.Source == CompositeRouteSourceExplicit || !compositeTextEndpoint(endpoint) || r == nil || r.modelOwnershipResolver == nil {
-		return decisions, nil
-	}
-	if _, ok := DetectModelPlatform(model); !ok {
-		return decisions, nil
-	}
-	ownership, err := r.modelOwnershipResolver(ctx, groupID, strings.TrimSpace(model))
-	if err != nil {
-		return decisions, nil
-	} // preserve canonical-provider availability on catalog errors
-	platforms := orderedCompositeOwners(ownership.Platforms)
-	seen := map[string]bool{primary.TargetPlatform: true}
-	for _, platform := range platforms {
-		if seen[platform] || !compositeTextPlatform(platform) {
-			continue
-		}
-		seen[platform] = true
-		candidate := primary
-		candidate.TargetPlatform = platform
-		candidate.Source = CompositeRouteSourceAccount
-		decisions = append(decisions, candidate)
-	}
-	return decisions, nil
-}
-
-func compositeTextEndpoint(endpoint string) bool {
-	switch endpoint {
-	case CompositeRouteEndpointMessages, CompositeRouteEndpointChatCompletions, CompositeRouteEndpointResponses:
-		return true
-	default:
-		return false
-	}
-}
-
-func compositeTextPlatform(platform string) bool {
-	switch platform {
-	case PlatformAnthropic, PlatformOpenAI, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo:
-		return true
-	default:
-		return false
-	}
-}
-
-func orderedCompositeOwners(owners []string) []string {
-	platforms := make([]string, 0, len(owners))
-	for _, platform := range owners {
-		if compositeTextPlatform(platform) {
-			platforms = append(platforms, platform)
-		}
-	}
-	sort.Slice(platforms, func(i, j int) bool {
-		if platforms[i] == PlatformOpenCodeGo {
-			return platforms[j] != PlatformOpenCodeGo
-		}
-		if platforms[j] == PlatformOpenCodeGo {
-			return false
-		}
-		return platforms[i] < platforms[j]
-	})
-	return platforms
 }
